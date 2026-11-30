@@ -40,13 +40,15 @@ void Check(CcuResult result) {
 // Original portions Copyright (c) 2025 Huawei Technologies Co., Ltd.
 // Distributed under CANN Open Software License Agreement Version 2.0.
 
-// Reuse one event array for sequential requests, segments and both LoopGroups.
-// HBM reserves no CcuBuffer/MS resources. Loop address slots 0/1 are distinct
-// from stable request bases; LoopGroup advances the former in hardware.
+// Reuse one event array and one MS buffer array for sequential requests,
+// segments and both LoopGroups. Loop address slots 0/1 are distinct from
+// stable request bases; LoopGroup advances addresses, MS banks and events.
 class HbmAllGather {
  public:
   explicit HbmAllGather(const SimplerCcuRegistrationBinding* binding)
-      : binding_(binding), events_(pypto_ccu::kLanes) {}
+      : binding_(binding),
+        events_(pypto_ccu::kLanes),
+        buffers_(pypto_ccu::kLanes * pypto_ccu::kMsBanksPerChunk) {}
 
   void Emit(std::array<ccu::Variable, kWords>& words, ccu::Variable segment_offset,
             ccu::Variable addr_offset, ccu::Variable iterations,
@@ -81,7 +83,7 @@ class HbmAllGather {
     };
     auto emit_chunk = [&](uint32_t slot) { EmitChunk(slot); };
 
-    // Main: 16 lanes, 32 KiB between lanes, 512 KiB between loop iterations.
+    // Main: 128 lanes, 32 KiB between lanes, 4 MiB between loop iterations.
     CCU_IF(iterations != 0) {
       ccu::Variable zero, length, loop_param, parallel_cfg, offset_cfg;
       zero = 0;
@@ -120,6 +122,11 @@ class HbmAllGather {
  private:
   void EmitChunk(uint32_t slot) {
     const auto event = events_[slot];
+    // Read this lane's HBM chunk into its MS banks once. Peer writes then share
+    // that buffer, so the seven channels are not seven more HBM reads.
+    ccu::CcuBuffer& bank = buffers_[slot * pypto_ccu::kMsBanksPerChunk];
+    Check(ccu::LocalCopy(bank, source_[slot], length_[slot], event, 1));
+    Check(ccu::EventWait(event, 1));
     // Transfer masks describe destinations, independently of LoopGroup lanes.
     // Drain each group of 16 destinations before reusing that lane's event.
     for (uint32_t begin = 0; begin < kRanks; begin += 16) {
@@ -127,10 +134,10 @@ class HbmAllGather {
       for (uint32_t peer = begin; peer < end; ++peer) {
         const auto bit = static_cast<uint16_t>(1u << (peer - begin));
         if (peer == binding_->rank_id) {
-          Check(ccu::LocalCopy(local_[slot][peer], source_[slot], length_[slot], event, bit));
+          Check(ccu::LocalCopy(local_[slot][peer], bank, length_[slot], event, bit));
         } else {
-          Check(ccu::Write(binding_->channels[peer], remote_[slot][peer], source_[slot],
-                           length_[slot], event, bit));
+          Check(ccu::Write(binding_->channels[peer], remote_[slot][peer], bank, length_[slot],
+                           event, bit));
         }
       }
       Check(ccu::EventWait(event, static_cast<uint16_t>((1u << (end - begin)) - 1)));
@@ -138,6 +145,7 @@ class HbmAllGather {
   }
   const SimplerCcuRegistrationBinding* binding_;
   ccu::Array<ccu::Event> events_;
+  ccu::Array<ccu::CcuBuffer> buffers_;
   std::array<ccu::LocalAddr, 2> source_;
   std::array<std::array<ccu::LocalAddr, kRanks>, 2> local_;
   std::array<std::array<ccu::RemoteAddr, kRanks>, 2> remote_;

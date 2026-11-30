@@ -79,7 +79,7 @@ void CheckLargeRow(uint64_t bytes) {
   assert(captured[1].value == bytes && captured[2].value == bytes * (TEST_RANKS - 1));
   assert(captured[3].value == bytes / pypto_ccu::kSegmentBytes);
   assert(captured[5].value <= 8191);
-  assert(captured[4].value == captured[5].value * 16 * 32768);
+  assert(captured[4].value == captured[5].value * pypto_ccu::kLanes * pypto_ccu::kChunkBytes);
   const auto config = captured[6].value;
   const uint64_t repeat = (config >> 55) & 127;
   const uint64_t index = (config >> 48) & 127;
@@ -88,7 +88,7 @@ void CheckLargeRow(uint64_t bytes) {
   uint64_t remainder = 0;
   if (config != 0) {
     assert(total == 1 || total == 2);
-    assert(index == total - 1 && repeat + total <= 16);
+    assert(index == total - 1 && repeat + total <= pypto_ccu::kLanes);
     assert(residual > 0 && residual <= 32768);
     remainder = total == 1 ? (repeat + 1) * residual : residual + (repeat + 1) * 32768;
   }
@@ -141,5 +141,6 @@ int main() {
   // Exact-limit GoSize must move the overflowing 8192nd stripe to remainder.
   constexpr auto maximum = pypto_ccu::CalcGoSize(pypto_ccu::kSegmentBytes);
   static_assert(maximum.iterations == 8191 && maximum.residual == 32768);
-  static_assert(maximum.parallel == ((uint64_t{14} << 55) | (uint64_t{1} << 48) | (uint64_t{2} << 41)));
+  static_assert(maximum.parallel ==
+                ((uint64_t{pypto_ccu::kLanes - 2} << 55) | (uint64_t{1} << 48) | (uint64_t{2} << 41)));
 }

@@ -19,9 +19,11 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "platform_comm/ccu/ccu_native_abi.h"
+#include "allgather_schedule.hpp"
 
 namespace simpler::ccu {
 inline constexpr uint8_t sdk_build_id[32] = {0x12};
@@ -34,7 +36,8 @@ std::array<uint64_t, 9 + 3 * TEST_RANKS> words;
 std::array<uint32_t, TEST_RANKS> physical_ranks;
 std::array<uint32_t, TEST_RANKS> peer_slots;
 std::array<bool, TEST_RANKS> written;
-std::array<uint16_t, 16> transfer_bits;
+std::array<uint16_t, pypto_ccu::kLanes> transfer_bits;
+std::array<bool, pypto_ccu::kLanes> staging_pending;
 std::array<uint64_t, TEST_RANKS> copied_bytes, output_bases;
 uint64_t input_base, block_bytes;
 uint32_t event_offset;
@@ -91,14 +94,30 @@ struct Event {
   uint64_t handle;
   explicit Event(uint64_t h = 100) : handle(h) {}
 };
+struct StagedChunk {
+  std::vector<uint8_t> bytes;
+  uint64_t logical_offset = 0;
+  uint64_t length = 0;
+  bool ready = false;
+};
+struct CcuBuffer {
+  uint32_t id = 0;
+  std::shared_ptr<StagedChunk> chunk = std::make_shared<StagedChunk>();
+};
 template <typename T>
 struct Array {
   std::vector<T> items;
   explicit Array(uint32_t count) : items(count) {
-    assert(count == 16);
-    for (uint32_t i = 0; i < count; ++i) items[i].handle = 100 + i;
+    if constexpr (std::is_same<T, Event>::value) {
+      assert(count == pypto_ccu::kLanes);
+      for (uint32_t i = 0; i < count; ++i) items[i].handle = 100 + i;
+    } else {
+      static_assert(std::is_same<T, CcuBuffer>::value, "unsupported CCU array element");
+      assert(count == pypto_ccu::kLanes * pypto_ccu::kMsBanksPerChunk);
+      for (uint32_t i = 0; i < count; ++i) items[i].id = i;
+    }
   }
-  T operator[](uint32_t index) { return items[index]; }
+  T& operator[](uint32_t index) { return items[index]; }
 };
 struct Func;
 Func* capturing = nullptr;
@@ -128,12 +147,12 @@ struct LoopGroup {
     const uint32_t index = (parallel.value >> 48) & 127;
     const uint32_t total = (parallel.value >> 41) & 127;
     assert(total >= 1 && total <= max_loops && loops.size() == max_loops && index < total);
-    assert(((offsets.value >> 10) & 2047) == 0);  // no MS banks
-    assert((offsets.value & 1023) == 1);          // consecutive per-lane CKEs
+    assert(((offsets.value >> 10) & 2047) == pypto_ccu::kMsBanksPerChunk);
+    assert((offsets.value & 1023) == 1);  // consecutive per-lane CKEs
     const uint64_t lane_stride = offsets.value >> 21;
-    assert(lane_stride == 32768);
+    assert(lane_stride == pypto_ccu::kChunkBytes);
     if (max_loops == 1) {
-      assert(repeat == 15 && index == 0);
+      assert(repeat + 1 == pypto_ccu::kLanes && index == 0);
       ++model::main_groups;
     } else {
       assert(max_loops == 2);
@@ -150,7 +169,7 @@ struct LoopGroup {
       const uint64_t iterations = loop.param & 8191;
       const uint64_t stride = loop.param >> 13;
       const uint32_t lanes = i == index ? repeat + 1 : 1;
-      assert(lanes + i <= 16);
+      assert(lanes + i <= pypto_ccu::kLanes);
       std::vector<uint64_t> bases;
       for (const auto& address : loop.body.addresses) bases.push_back(*address);
       for (uint64_t iteration = 0; iteration < iterations; ++iteration) {
@@ -196,7 +215,13 @@ inline CcuResult EventWait(const Event& event, uint16_t mask) {
     model::phase = 1;
   } else {
     const auto lane = event.handle - 100 + model::event_offset;
-    assert(lane < 16 && model::phase == 3);
+    assert(lane < pypto_ccu::kLanes && model::phase == 3);
+    if (mask == 1 && model::next_slot == 0 && model::staging_pending[lane]) {
+      assert(model::transfer_bits[lane] == 1);
+      model::transfer_bits[lane] = 0;
+      model::staging_pending[lane] = false;
+      return CCU_SUCCESS;
+    }
     assert(model::next_slot % 16 == 0 || model::next_slot == TEST_RANKS);
     const auto batch = (model::next_slot - 1) % 16 + 1;
     assert(mask == (1u << batch) - 1 && model::transfer_bits[lane] == mask);
@@ -210,6 +235,7 @@ inline CcuResult EventRecord(const Event& event, uint16_t mask) {
   assert(model::waits == model::peers);
   for (const auto bytes : model::copied_bytes) assert(bytes == model::block_bytes);
   model::copied_bytes.fill(0);
+  model::staging_pending.fill(false);
   ++model::done_count;
   model::phase = 0;
   model::next_slot = 0;
@@ -248,7 +274,7 @@ inline void Copy(const Address& dst, const LocalAddr& src, const Variable& bytes
   assert(model::phase == 2 || model::phase == 3);
   assert(model::waits == model::peers && src.token.value == 101);
   const auto lane = event.handle - 100 + model::event_offset;
-  assert(lane < 16 && mask == (1u << (model::next_slot % 16)));
+  assert(lane < pypto_ccu::kLanes && mask == (1u << (model::next_slot % 16)));
   assert(!(model::transfer_bits[lane] & mask));
   const auto slot = model::peer_slots[model::next_slot];
   const auto offset = *src.addr.cell - model::input_base;
@@ -258,6 +284,48 @@ inline void Copy(const Address& dst, const LocalAddr& src, const Variable& bytes
   if (!model::dry_run)
     std::memcpy(reinterpret_cast<void*>(*dst.cell), reinterpret_cast<const void*>(*src.addr.cell),
                 bytes.value);
+  model::copied_bytes[slot] += bytes.value;
+  model::written[slot] = true;
+  ++model::next_slot;
+  model::transfer_bits[lane] |= mask;
+  model::phase = 3;
+}
+inline void Stage(const CcuBuffer& bank, const LocalAddr& src, const Variable& bytes, const Event& event,
+                  uint16_t mask) {
+  assert(model::phase == 2 || model::phase == 3);
+  assert(model::waits == model::peers && src.token.value == 101 && mask == 1);
+  const auto lane = event.handle - 100 + model::event_offset;
+  assert(lane < pypto_ccu::kLanes && !(model::transfer_bits[lane] & mask));
+  const auto offset = *src.addr.cell - model::input_base;
+  assert(offset + bytes.value <= model::block_bytes);
+  bank.chunk->logical_offset = offset;
+  bank.chunk->length = bytes.value;
+  bank.chunk->ready = true;
+  if (!model::dry_run) {
+    bank.chunk->bytes.resize(bytes.value);
+    std::memcpy(bank.chunk->bytes.data(), reinterpret_cast<const void*>(*src.addr.cell), bytes.value);
+  }
+  model::transfer_bits[lane] |= mask;
+  model::staging_pending[lane] = true;
+  model::phase = 3;
+}
+inline void Publish(const Address& dst, const CcuBuffer& bank, const Variable& bytes, const Event& event,
+                    uint16_t mask) {
+  assert(model::phase == 2 || model::phase == 3);
+  assert(model::waits == model::peers);
+  assert(bank.chunk->ready && bank.chunk->length == bytes.value);
+  const auto lane = event.handle - 100 + model::event_offset;
+  assert(lane < pypto_ccu::kLanes && mask == (1u << (model::next_slot % 16)));
+  assert(!(model::transfer_bits[lane] & mask));
+  const auto slot = model::peer_slots[model::next_slot];
+  const auto offset = bank.chunk->logical_offset;
+  assert(offset == model::copied_bytes[slot]);
+  assert(offset + bytes.value <= model::block_bytes);
+  assert(*dst.cell == model::output_bases[slot] + model::source_rank * model::block_bytes + offset);
+  if (!model::dry_run) {
+    assert(bank.chunk->bytes.size() == bytes.value);
+    std::memcpy(reinterpret_cast<void*>(*dst.cell), bank.chunk->bytes.data(), bytes.value);
+  }
   model::copied_bytes[slot] += bytes.value;
   model::written[slot] = true;
   ++model::next_slot;
@@ -294,6 +362,44 @@ inline CcuResult LocalCopy(const LocalAddr& dst, const LocalAddr& src, const Var
   Copy(dst.addr, src, bytes, event, mask);
   return CCU_SUCCESS;
 }
+inline CcuResult LocalCopy(const CcuBuffer& dst, const LocalAddr& src, const Variable& bytes, const Event& event,
+                           uint16_t mask) {
+  if (capturing) {
+    capturing->AddressUsed(src.addr);
+    capturing->ops.push_back([dst, src, bytes, event, mask]() { LocalCopy(dst, src, bytes, event, mask); });
+    return CCU_SUCCESS;
+  }
+  Stage(dst, src, bytes, event, mask);
+  return CCU_SUCCESS;
+}
+inline CcuResult LocalCopy(const LocalAddr& dst, const CcuBuffer& src, const Variable& bytes, const Event& event,
+                           uint16_t mask) {
+  if (capturing) {
+    capturing->AddressUsed(dst.addr);
+    capturing->ops.push_back([dst, src, bytes, event, mask]() { LocalCopy(dst, src, bytes, event, mask); });
+    return CCU_SUCCESS;
+  }
+  assert(model::peer_slots[model::next_slot] == model::source_rank &&
+         dst.token.value == 200 + model::source_rank);
+  if (model::fail_local_copy) throw CCU_E_INTERNAL;
+  Publish(dst.addr, src, bytes, event, mask);
+  return CCU_SUCCESS;
+}
+inline CcuResult Write(uint64_t channel, const RemoteAddr& dst, const CcuBuffer& src, const Variable& bytes,
+                       const Event& event, uint16_t mask) {
+  if (capturing) {
+    capturing->AddressUsed(dst.addr);
+    capturing->ops.push_back(
+        [channel, dst, src, bytes, event, mask]() { Write(channel, dst, src, bytes, event, mask); });
+    return CCU_SUCCESS;
+  }
+  const auto slot = model::peer_slots[model::next_slot];
+  assert(slot != model::source_rank);
+  assert(channel == 1000 + model::physical_ranks[slot]);
+  assert(dst.token.value == 200 + slot);
+  Publish(dst.addr, src, bytes, event, mask);
+  return CCU_SUCCESS;
+}
 }  // namespace AscendC::ccu
 #define CCU_WHILE(condition) while (condition)
 #define CCU_IF(condition) if ((assert(AscendC::ccu::capturing == nullptr), (condition)))
@@ -324,6 +430,7 @@ void RunCase(uint32_t rank, uint64_t count, bool failure, bool dry_run, int trig
   model::trigger_waits = 0;
   model::stream_closed = false;
   model::transfer_bits.fill(0);
+  model::staging_pending.fill(false);
   model::copied_bytes.fill(0);
   model::input_base = model::words[0];
   model::block_bytes = count * 2;

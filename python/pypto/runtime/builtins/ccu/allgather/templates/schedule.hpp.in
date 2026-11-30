@@ -26,7 +26,12 @@
 #endif
 namespace pypto_ccu {
 constexpr uint32_t kChunkBytes = 32768;
-constexpr uint32_t kLanes = 16;
+constexpr uint32_t kMsSize = 4096;
+// One 32 KiB chunk occupies 8 MS banks. CCU_MS provides 1024 banks and 160
+// events; 128 lanes fill the banks and stay inside both the event budget and
+// the 7-bit LoopGroup repeat field.
+constexpr uint32_t kLanes = 128;
+constexpr uint32_t kMsBanksPerChunk = kChunkBytes / kMsSize;
 constexpr uint64_t kMaxIterations = 8191;
 constexpr uint64_t kSegmentBytes = uint64_t{kChunkBytes} * kLanes * (kMaxIterations + 1);
 
@@ -38,8 +43,9 @@ PYPTO_CCU_INLINE constexpr uint64_t EncodeParallelParam(uint64_t repeat, uint64_
   return (repeat << 55) | (index << 48) | (total << 41);
 }
 PYPTO_CCU_INLINE constexpr uint64_t EncodeOffsetParam() {
-  // HBM uses no MS banks: only address and per-lane completion-event strides.
-  return (uint64_t{kChunkBytes} << 21) | 1;
+  // Address, MS-bank and completion-event stride for one lane. Each lane stages
+  // its chunk into its own 8 banks, then the next lane starts 8 banks later.
+  return (uint64_t{kChunkBytes} << 21) | (uint64_t{kMsBanksPerChunk} << 10) | 1;
 }
 struct GoSize {
   uint64_t addr_offset, iterations, parallel, residual;
